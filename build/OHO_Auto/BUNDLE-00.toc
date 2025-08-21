@@ -1,0 +1,1 @@
+([('OHO_Auto', '/Users/mac/Documents/gui/dist/OHO_Auto', 'EXECUTABLE')],)

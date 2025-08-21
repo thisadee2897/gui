@@ -1,0 +1,5 @@
+rpaframework>=28.0.0
+PySimpleGUI>=4.60.0
+pynput>=1.7.6
+pyautogui>=0.9.54
+Pillow>=10.0.0

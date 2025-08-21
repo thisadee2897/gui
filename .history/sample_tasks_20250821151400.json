@@ -1,0 +1,39 @@
+[
+  {
+    "name": "Sample Web Automation",
+    "created": "2024-08-21T12:00:00",
+    "modified": "2024-08-21T12:00:00",
+    "steps": [
+      {
+        "type": "mouse_click",
+        "description": "Click browser icon",
+        "parameters": {
+          "x": 100,
+          "y": 50,
+          "button": "left"
+        }
+      },
+      {
+        "type": "delay",
+        "description": "Wait for browser to load",
+        "parameters": {
+          "seconds": 3
+        }
+      },
+      {
+        "type": "type_text",
+        "description": "Type website URL",
+        "parameters": {
+          "text": "https://www.example.com"
+        }
+      },
+      {
+        "type": "key_press",
+        "description": "Press Enter",
+        "parameters": {
+          "key": "enter"
+        }
+      }
+    ]
+  }
+]
