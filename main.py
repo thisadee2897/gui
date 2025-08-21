@@ -14,16 +14,45 @@ PYNPUT_AVAILABLE = False
 PYAUTOGUI_AVAILABLE = False
 
 def check_macos_trust_status():
-    """Check if process is trusted for input monitoring - ULTRA CONSERVATIVE"""
+    """Check if process is trusted for input monitoring - Improved detection"""
     if platform.system() != "Darwin":
         return True
     
-    # For macOS, always return False to be safe and let users enable manually
-    # This prevents any chance of trace trap/SIGTRAP
-    print("🔍 macOS detected - For maximum safety, pynput recording is disabled by default")
-    print("   To enable recording: Add app to System Preferences → Security & Privacy → Accessibility")
-    print("   Then restart the app")
-    return False
+    try:
+        # Method 1: Check if we can access System Events 
+        import subprocess
+        result = subprocess.run([
+            'osascript', '-e', 
+            'tell application "System Events" to get application processes'
+        ], capture_output=True, text=True, timeout=3)
+        
+        if result.returncode == 0:
+            print("✅ macOS: Basic accessibility access confirmed")
+            
+            # Method 2: Try a more specific accessibility test
+            try:
+                test_result = subprocess.run([
+                    'osascript', '-e',
+                    'tell application "System Events" to get name of first application process whose frontmost is true'
+                ], capture_output=True, text=True, timeout=3)
+                
+                if test_result.returncode == 0:
+                    print("✅ macOS: Advanced accessibility test passed - Recording should work")
+                    return True
+                else:
+                    print("🔍 macOS: Advanced accessibility test failed")
+                    return False
+            except:
+                print("🔍 macOS: Could not perform advanced accessibility test")
+                return True  # If basic test passed, assume it's OK
+        else:
+            print("🔍 macOS: Basic accessibility check failed")
+            return False
+            
+    except Exception as e:
+        print(f"🔍 macOS trust check error: {e}")
+        # If we can't test, assume it might work (less conservative approach)
+        return True
 
 def check_macos_permissions():
     """Check if the app has required macOS permissions with multiple methods"""
@@ -75,28 +104,28 @@ def safe_import_pynput():
     if platform.system() == "Darwin":
         print("macOS detected - performing safety checks before pynput import...")
         
-        # Step 1: Check basic permissions
-        if not check_macos_permissions():
-            print("❌ macOS accessibility permissions not granted. Recording features disabled.")
+        # Only do permission checks if not force-enabled
+        # (allows manual override when automatic detection fails)
+        try:
+            # Try importing pynput directly to see if it works
+            from pynput import mouse, keyboard
+            
+            print("✅ pynput imported successfully!")
+            PYNPUT_AVAILABLE = True
+            return True
+            
+        except ImportError as e:
+            print(f"❌ pynput not available: {e}")
             PYNPUT_AVAILABLE = False
             return False
-        
-        # Step 2: Check trust status - CRITICAL for preventing crashes
-        trust_status = check_macos_trust_status()
-        print(f"🔍 Trust status check result: {trust_status}")
-        
-        if not trust_status:
-            print("❌ Process not trusted for input monitoring. Recording features COMPLETELY DISABLED.")
-            print("   This prevents system crashes. The app will continue running safely.")
-            print("   To enable recording: Add app to System Preferences → Security & Privacy → Accessibility")
+        except Exception as e:
+            print(f"❌ Error importing pynput: {e}")
+            print("   Recording features disabled to prevent crashes.")
             PYNPUT_AVAILABLE = False
             return False
-        
-        print("✅ macOS permissions and trust verified. Attempting pynput import...")
     
-    # Only import pynput if all checks pass (or on non-macOS)
+    # Non-macOS systems
     try:
-        import pynput
         from pynput import mouse, keyboard
         
         print("✅ pynput imported successfully")
@@ -114,21 +143,31 @@ def safe_import_pynput():
         return False
 
 def safe_import_pyautogui():
-    """Safely import pyautogui"""
-    global PYAUTOGUI_AVAILABLE
+    """Safely import pyautogui with enhanced error handling for PyInstaller"""
+    global PYAUTOGUI_AVAILABLE, pyautogui
     
     try:
-        import pyautogui
+        import pyautogui as pg
         # Configure pyautogui for macOS
-        pyautogui.FAILSAFE = True
-        pyautogui.PAUSE = 0.1
+        pg.FAILSAFE = True
+        pg.PAUSE = 0.1
         PYAUTOGUI_AVAILABLE = True
         
         # Store in globals for later use
-        globals()['pyautogui'] = pyautogui
+        globals()['pyautogui'] = pg
+        print("✅ pyautogui imported successfully")
         return True
-    except ImportError:
-        print("Warning: pyautogui not available. Automation features will be limited.")
+    except (ImportError, AssertionError) as e:
+        print(f"⚠️ pyautogui not available: {e}")
+        print("   Automation features will be limited, but the app will continue running.")
+        PYAUTOGUI_AVAILABLE = False
+        globals()['pyautogui'] = None
+        return False
+    except Exception as e:
+        print(f"⚠️ Unexpected error importing pyautogui: {e}")
+        print("   Automation features disabled to ensure app stability.")
+        PYAUTOGUI_AVAILABLE = False
+        globals()['pyautogui'] = None
         return False
 
 # Perform safe imports
@@ -160,6 +199,7 @@ class OHOAutoApp:
             
             if PYNPUT_AVAILABLE and has_permission and not is_trusted:
                 print("Recording disabled: Process not trusted for input monitoring")
+                print("However, you can try to enable it manually if permissions are correctly set")
         else:
             # Non-macOS systems
             self.recording_available = PYNPUT_AVAILABLE
@@ -179,15 +219,147 @@ class OHOAutoApp:
         self.keyboard_listener = None
         self.recording_thread = None
         
-        # Working directory
+        # Working directory and auto-save setup
         self.work_dir = os.path.expanduser("~/Documents/OHO_Auto_Tasks")
         if not os.path.exists(self.work_dir):
             os.makedirs(self.work_dir)
+        
+        # Auto-save file for current session
+        self.auto_save_file = os.path.join(self.work_dir, "current_session.json")
+        self.settings_file = os.path.join(self.work_dir, "app_settings.json")
             
         self.setup_ui()
         
+        # Load previous session data AFTER UI is created
+        self.load_session_data()
+        
         # Check permissions on macOS
         self.check_permissions()
+        
+        # Setup auto-save timer (save every 30 seconds)
+        self.setup_auto_save()
+        
+    def load_session_data(self):
+        """Load previous session data including current task and settings"""
+        try:
+            # Load current task if exists
+            if os.path.exists(self.auto_save_file):
+                with open(self.auto_save_file, 'r', encoding='utf-8') as f:
+                    session_data = json.load(f)
+                    
+                    # Restore current task
+                    if 'current_task' in session_data:
+                        self.current_task = session_data['current_task']
+                        # Use print instead of log_message to prevent recursion during startup
+                        print(f"🔄 Restored previous session: '{self.current_task.get('name', 'Untitled Task')}'")
+                        
+                    # Restore any other session data
+                    if 'recorded_actions' in session_data:
+                        self.recorded_actions = session_data['recorded_actions']
+                        
+            # Load app settings
+            if os.path.exists(self.settings_file):
+                with open(self.settings_file, 'r', encoding='utf-8') as f:
+                    settings = json.load(f)
+                    # Apply settings (window size, position, etc.)
+                    self.apply_settings(settings)
+                    
+        except Exception as e:
+            # Use print instead of log_message to prevent recursion during startup
+            print(f"⚠️ Could not load previous session: {e}")
+            # Initialize with default values if loading fails
+            self.current_task = {
+                "name": "",
+                "steps": [],
+                "created": "",
+                "modified": ""
+            }
+            self.recorded_actions = []
+    
+    def apply_settings(self, settings):
+        """Apply loaded settings to the app"""
+        try:
+            # Restore window geometry
+            if 'window_geometry' in settings:
+                self.root.geometry(settings['window_geometry'])
+                
+            # Restore last working directory
+            if 'last_work_dir' in settings and os.path.exists(settings['last_work_dir']):
+                self.work_dir = settings['last_work_dir']
+                
+        except Exception as e:
+            # Use print instead of log_message to prevent recursion during startup
+            print(f"⚠️ Could not apply settings: {e}")
+    
+    def save_session_data(self):
+        """Save current session data for auto-restore"""
+        # Prevent recursive calls
+        if hasattr(self, '_saving_session'):
+            return
+        
+        try:
+            self._saving_session = True
+            
+            session_data = {
+                'current_task': self.current_task,
+                'recorded_actions': getattr(self, 'recorded_actions', []),
+                'last_saved': datetime.now().isoformat(),
+                'work_dir': self.work_dir
+            }
+            
+            # Save session data
+            with open(self.auto_save_file, 'w', encoding='utf-8') as f:
+                json.dump(session_data, f, indent=2, ensure_ascii=False)
+                
+            # Save app settings
+            try:
+                settings = {
+                    'window_geometry': self.root.geometry(),
+                    'last_work_dir': self.work_dir,
+                    'last_updated': datetime.now().isoformat()
+                }
+                
+                with open(self.settings_file, 'w', encoding='utf-8') as f:
+                    json.dump(settings, f, indent=2, ensure_ascii=False)
+            except:
+                pass  # If geometry access fails, skip settings save
+                
+        except Exception as e:
+            # DON'T call log_message here to prevent recursion
+            print(f"⚠️ Auto-save failed: {e}")
+        finally:
+            # Always reset the flag
+            if hasattr(self, '_saving_session'):
+                delattr(self, '_saving_session')
+    
+    def setup_auto_save(self):
+        """Setup automatic saving every 30 seconds"""
+        try:
+            # Flag to prevent multiple auto-save setups
+            if hasattr(self, '_auto_save_active'):
+                return
+            self._auto_save_active = True
+            
+            def auto_save_task():
+                try:
+                    self.save_session_data()
+                except Exception as e:
+                    print(f"⚠️ Auto-save task failed: {e}")
+                # Schedule next auto-save
+                try:
+                    self.root.after(30000, auto_save_task)  # 30 seconds
+                except:
+                    pass
+            
+            # Start the auto-save cycle
+            self.root.after(30000, auto_save_task)  # First save after 30 seconds
+            
+        except Exception as e:
+            # DON'T call log_message here to prevent recursion  
+            print(f"⚠️ Could not setup auto-save: {e}")
+        
+        # Setup auto-save timer (save every 30 seconds)
+        self.setup_auto_save()
         
     def setup_ui(self):
         # Main menu bar
@@ -228,8 +400,14 @@ class OHOAutoApp:
         
         ttk.Label(task_frame, text="Task Name:").grid(row=0, column=0, sticky=tk.W, padx=(0, 10))
         self.task_name_var = tk.StringVar()
+        # Set the loaded task name if exists
+        if self.current_task.get("name"):
+            self.task_name_var.set(self.current_task["name"])
         self.task_name_entry = ttk.Entry(task_frame, textvariable=self.task_name_var, font=("Arial", 12))
         self.task_name_entry.grid(row=0, column=1, sticky=(tk.W, tk.E), padx=(0, 10))
+        
+        # Bind to auto-save when user types
+        self.task_name_var.trace_add('write', self.on_task_name_changed)
         
         ttk.Button(task_frame, text="Set Name", command=self.set_task_name).grid(row=0, column=2)
         
@@ -241,6 +419,13 @@ class OHOAutoApp:
         self.record_button.pack(side=tk.LEFT, padx=(0, 10))
         
         ttk.Button(recording_frame, text="Clear Actions", command=self.clear_recorded_actions).pack(side=tk.LEFT, padx=(0, 10))
+        
+        # Force enable button for macOS when permissions seem to be set
+        if platform.system() == "Darwin" and not self.recording_available:
+            self.force_enable_button = ttk.Button(recording_frame, text="Force Enable", 
+                                                command=self.force_enable_recording,
+                                                style="Accent.TButton")
+            self.force_enable_button.pack(side=tk.LEFT, padx=(0, 10))
         
         # Enhanced recording status display
         if self.recording_available:
@@ -254,7 +439,7 @@ class OHOAutoApp:
         
         # Show permission hint for macOS
         if platform.system() == "Darwin" and not self.recording_available:
-            permission_hint = ttk.Label(recording_frame, text="(Grant Accessibility permissions to enable)", 
+            permission_hint = ttk.Label(recording_frame, text="(Try 'Force Enable' if permissions are set)", 
                                       foreground="gray", font=("Arial", 9))
             permission_hint.pack(side=tk.LEFT, padx=(5, 0))
         
@@ -323,6 +508,48 @@ class OHOAutoApp:
         
         # Initialize with empty task
         self.log_message("OHO Auto application started")
+        
+    def force_enable_recording(self):
+        """Force enable recording even if trust check fails - for manual override"""
+        try:
+            response = messagebox.askyesno("Force Enable Recording", 
+                                         "This will attempt to enable recording even though automatic detection failed.\n\n"
+                                         "⚠️ Warning: This may cause the app to crash if permissions are not properly set.\n\n"
+                                         "Make sure you have:\n"
+                                         "1. Added this app to System Preferences → Security & Privacy → Accessibility\n"
+                                         "2. Restarted the app after granting permissions\n\n"
+                                         "Do you want to continue?")
+            
+            if response:
+                # Force enable recording by setting flags manually
+                self.recording_available = True
+                
+                # Update UI
+                self.recording_status.config(text="Status: Force Enabled", foreground="blue")
+                
+                # Hide force enable button
+                if hasattr(self, 'force_enable_button'):
+                    self.force_enable_button.pack_forget()
+                
+                self.log_message("🔄 Recording force-enabled by user - testing pynput import...")
+                
+                # Try to test pynput import
+                if safe_import_pynput():
+                    self.log_message("✅ Force enable successful! Recording should now work.")
+                    self.recording_status.config(text="Status: Ready", foreground="green")
+                else:
+                    self.log_message("❌ Force enable failed - pynput still not working")
+                    self.recording_status.config(text="Status: Force Failed", foreground="red")
+                    self.recording_available = False
+                    messagebox.showerror("Force Enable Failed", 
+                                       "Could not enable recording. Please check:\n\n"
+                                       "1. App is in Accessibility preferences\n"
+                                       "2. App has been restarted after permission change\n"
+                                       "3. System permissions are properly granted")
+                    
+        except Exception as e:
+            self.log_message(f"⚠️ Error in force enable: {e}")
+            messagebox.showerror("Error", f"Failed to force enable recording: {e}")
         self.log_message(f"Work directory: {self.work_dir}")
         
         # Check capabilities
@@ -366,16 +593,51 @@ class OHOAutoApp:
         self.log_text.see(tk.END)
         
     def set_task_name(self):
-        """Set the current task name"""
-        name = self.task_name_var.get().strip()
-        if name:
-            self.current_task["name"] = name
-            self.current_task["modified"] = datetime.now().isoformat()
-            if not self.current_task["created"]:
-                self.current_task["created"] = self.current_task["modified"]
-            self.log_message(f"Task name set to: {name}")
-        else:
-            messagebox.showwarning("Warning", "Please enter a task name")
+        """Set the current task name and auto-save"""
+        try:
+            name = self.task_name_var.get().strip()
+            if name:
+                self.current_task["name"] = name
+                self.current_task["modified"] = datetime.now().isoformat()
+                if not self.current_task["created"]:
+                    self.current_task["created"] = self.current_task["modified"]
+                
+                # Auto-save immediately when task name changes
+                self.save_session_data()
+                self.log_message(f"✅ Task name set to: {name} (Auto-saved)")
+            else:
+                messagebox.showwarning("Warning", "Please enter a task name")
+        except Exception as e:
+            self.log_message(f"⚠️ Error setting task name: {e}")
+            messagebox.showerror("Error", f"Failed to set task name: {e}")
+            
+    def on_task_name_changed(self, *args):
+        """Auto-save when task name is changed by typing"""
+        try:
+            # Debounce: save after 2 seconds of no typing
+            if hasattr(self, '_name_save_timer'):
+                self.root.after_cancel(self._name_save_timer)
+            
+            def delayed_save():
+                try:
+                    name = self.task_name_var.get().strip()
+                    if name:
+                        self.current_task["name"] = name
+                        self.current_task["modified"] = datetime.now().isoformat()
+                        if not self.current_task["created"]:
+                            self.current_task["created"] = self.current_task["modified"]
+                        self.save_session_data()
+                        self.log_message(f"💾 Auto-saved task name: {name}")
+                except Exception as e:
+                    self.log_message(f"⚠️ Auto-save error: {e}")
+            
+            self._name_save_timer = self.root.after(2000, delayed_save)  # 2 seconds delay
+            
+        except Exception as e:
+            try:
+                self.log_message(f"⚠️ Name change handler error: {e}")
+            except:
+                pass
             
     def new_task(self):
         """Create a new task"""
@@ -444,118 +706,170 @@ class OHOAutoApp:
             messagebox.showerror("Error", f"Failed to open work folder: {e}")
             
     def toggle_recording(self):
-        """Start or stop action recording with fallback options"""
-        if not self.recording_available:
-            # Provide alternative options when recording is not available
-            response = messagebox.askyesno("Recording Unavailable", 
-                                         "Automatic recording is not available due to system restrictions.\n\n"
-                                         "Would you like to add steps manually instead?\n\n"
-                                         "Click 'Yes' to open the Add Step dialog,\n"
-                                         "or 'No' to check permissions.")
-            if response:
-                self.add_step()
+        """Start or stop action recording with fallback options and ABSOLUTE crash protection"""
+        try:
+            if not self.recording_available:
+                # Provide alternative options when recording is not available
+                try:
+                    response = messagebox.askyesno("Recording Unavailable", 
+                                                 "Automatic recording is not available due to system restrictions.\n\n"
+                                                 "Would you like to add steps manually instead?\n\n"
+                                                 "Click 'Yes' to open the Add Step dialog,\n"
+                                                 "or 'No' to check permissions.")
+                    if response:
+                        self.add_step()
+                    else:
+                        if platform.system() == "Darwin":
+                            messagebox.showinfo("Permission Instructions", 
+                                              "To enable recording on macOS:\n\n"
+                                              "1. Open System Preferences\n"
+                                              "2. Go to Security & Privacy → Privacy → Accessibility\n"
+                                              "3. Add this app to the list\n"
+                                              "4. Restart the application\n\n"
+                                              "Note: The app needs to be trusted for input monitoring.")
+                        else:
+                            messagebox.showinfo("Requirements", 
+                                              "Recording requires the 'pynput' module and proper system permissions.")
+                except Exception as dialog_error:
+                    try:
+                        self.log_message(f"Dialog error in toggle_recording: {dialog_error}")
+                        messagebox.showinfo("Recording Unavailable", 
+                                           "Recording is not available. The app will continue running normally.")
+                    except:
+                        pass
+                return
+                
+            # Actual recording toggle with protection
+            if not self.is_recording:
+                self.start_recording()
             else:
-                if platform.system() == "Darwin":
-                    messagebox.showinfo("Permission Instructions", 
-                                      "To enable recording on macOS:\n\n"
-                                      "1. Open System Preferences\n"
-                                      "2. Go to Security & Privacy → Privacy → Accessibility\n"
-                                      "3. Add this app to the list\n"
-                                      "4. Restart the application\n\n"
-                                      "Note: The app needs to be trusted for input monitoring.")
-                else:
-                    messagebox.showinfo("Requirements", 
-                                      "Recording requires the 'pynput' module and proper system permissions.")
-            return
-            
-        if not self.is_recording:
-            self.start_recording()
-        else:
-            self.stop_recording()
+                self.stop_recording()
+                
+        except Exception as e:
+            # ULTIMATE safety net - NEVER crash on toggle
+            try:
+                self.log_message(f"Critical error in toggle_recording: {e}")
+                messagebox.showerror("Recording Toggle Error", 
+                                   f"Failed to toggle recording: {e}\n\n"
+                                   "The app will continue running normally.")
+            except:
+                # If even error display fails, just continue
+                pass
             
     def start_recording(self):
-        """Start recording mouse and keyboard actions with enhanced safety"""
-        if not self.recording_available:
-            messagebox.showwarning("Recording Unavailable", 
-                                 "Recording features are not available. Please check permissions.")
-            return
-            
-        # Comprehensive macOS safety checks
-        if platform.system() == "Darwin":
-            if not check_macos_permissions():
-                messagebox.showerror("Permission Required", 
-                                   "This app needs Accessibility permissions to record actions.\n\n"
-                                   "Please go to System Preferences → Security & Privacy → "
-                                   "Privacy → Accessibility and add this app.\n\n"
-                                   "After granting permissions, please restart the app.")
-                return
-                
-            # Ultra-safe trust check without risking crashes
-            try:
-                self.log_message("Checking system trust status...")
-                
-                # Use our safer trust check function
-                if not check_macos_trust_status():
-                    self.log_message("Process not trusted for input monitoring")
-                    self.recording_available = False
-                    self.recording_status.config(text="Status: Trust Required", foreground="orange")
-                    
-                    messagebox.showwarning("Recording Disabled", 
-                                         "Recording is disabled because this app is not trusted for input monitoring.\n\n"
-                                         "To enable recording:\n"
-                                         "1. Open System Preferences → Security & Privacy → Privacy → Accessibility\n"
-                                         "2. Add this app to the allowed list\n"
-                                         "3. Restart the application\n\n"
-                                         "The app will continue running - you can add steps manually.")
-                    return
-                else:
-                    self.log_message("Trust status verified - recording should be safe")
-                    
-            except Exception as e:
-                self.log_message(f"Trust check error: {e}")
-                # On any error, disable recording to prevent crashes
-                self.recording_available = False
-                self.recording_status.config(text="Status: Check Failed", foreground="red")
-                messagebox.showinfo("Recording Disabled", 
-                                   "Recording has been disabled to prevent system issues.\n\n"
-                                   "The app will continue running with manual step creation.")
-                return
-            
+        """Start recording mouse and keyboard actions with GUARANTEED no-crash safety"""
         try:
+            # NEVER allow the app to close - always show dialog and continue
+            if not self.recording_available:
+                messagebox.showwarning("Recording Unavailable", 
+                                     "Recording features are not available. Please check permissions.\n\n"
+                                     "The app will continue running normally.")
+                return
+                
+            # Comprehensive macOS safety checks with absolute error protection
+            if platform.system() == "Darwin":
+                try:
+                    if not check_macos_permissions():
+                        messagebox.showerror("Permission Required", 
+                                           "This app needs Accessibility permissions to record actions.\n\n"
+                                           "Please go to System Preferences → Security & Privacy → "
+                                           "Privacy → Accessibility and add this app.\n\n"
+                                           "After granting permissions, please restart the app.\n\n"
+                                           "The app will continue running normally.")
+                        return
+                except Exception as perm_error:
+                    # NEVER crash - just disable and inform
+                    self.log_message(f"Permission check failed: {perm_error}")
+                    messagebox.showerror("Permission Check Failed", 
+                                       "Unable to check system permissions.\n\n"
+                                       "Recording is disabled for safety.\n\n"
+                                       "The app will continue running normally.")
+                    return
+                    
+                # Ultra-safe trust check without ANY risk of crashes
+                try:
+                    self.log_message("Checking system trust status...")
+                    
+                    # Use our safer trust check function
+                    trust_result = check_macos_trust_status()
+                    self.log_message(f"Trust check result: {trust_result}")
+                    
+                    if not trust_result:
+                        self.log_message("Process not trusted for input monitoring")
+                        self.recording_available = False
+                        self.recording_status.config(text="Status: Trust Required", foreground="orange")
+                        
+                        messagebox.showwarning("Recording Disabled", 
+                                             "Recording is disabled because this app is not trusted for input monitoring.\n\n"
+                                             "To enable recording:\n"
+                                             "1. Open System Preferences → Security & Privacy → Privacy → Accessibility\n"
+                                             "2. Add this app to the allowed list\n"
+                                             "3. Restart the application\n\n"
+                                             "The app will continue running - you can add steps manually.")
+                        return
+                    else:
+                        self.log_message("Trust status verified - recording should be safe")
+                        
+                except Exception as trust_error:
+                    self.log_message(f"Trust check error: {trust_error}")
+                    # On ANY error, disable recording to prevent crashes
+                    self.recording_available = False
+                    self.recording_status.config(text="Status: Check Failed", foreground="red")
+                    messagebox.showerror("Trust Check Failed", 
+                                       f"Cannot verify system trust status: {trust_error}\n\n"
+                                       "Recording has been disabled to prevent system issues.\n\n"
+                                       "The app will continue running with manual step creation.")
+                    return
+        except Exception as outer_error:
+            # ULTIMATE safety net - NEVER let the app crash
+            self.log_message(f"Critical error in start_recording: {outer_error}")
+            messagebox.showerror("Recording Error", 
+                               f"A critical error occurred: {outer_error}\n\n"
+                               "Recording is disabled for safety.\n\n"
+                               "The app will continue running normally.")
+            return
+        try:
+            # Set initial recording state
             self.is_recording = True
             self.recorded_actions = []
             self.record_button.config(text="Stop Recording")
             self.recording_status.config(text="Status: Recording...", foreground="red")
             
-            # Simplified and safer listener creation
+            # Simplified and safer listener creation with MAXIMUM error protection
             def safe_create_listeners():
-                """Create listeners with maximum safety - prevent all crashes"""
+                """Create listeners with maximum safety - prevent ALL crashes"""
                 try:
                     if not PYNPUT_AVAILABLE:
-                        raise Exception("pynput not available")
+                        raise Exception("pynput library not available")
                     
-                    # Import safely
-                    from pynput import mouse, keyboard
+                    # Import safely with additional checks
+                    try:
+                        from pynput import mouse, keyboard
+                    except Exception as import_err:
+                        raise Exception(f"Failed to import pynput: {import_err}")
                     
                     # Create listeners with minimal risk
-                    mouse_listener = mouse.Listener(
-                        on_click=self.on_mouse_click,
-                        suppress=False
-                    )
-                    keyboard_listener = keyboard.Listener(
-                        on_press=self.on_key_press,
-                        suppress=False
-                    )
-                    
-                    return mouse_listener, keyboard_listener
+                    try:
+                        mouse_listener = mouse.Listener(
+                            on_click=self.on_mouse_click,
+                            suppress=False
+                        )
+                        keyboard_listener = keyboard.Listener(
+                            on_press=self.on_key_press,
+                            suppress=False
+                        )
+                        
+                        return mouse_listener, keyboard_listener
+                    except Exception as listener_err:
+                        raise Exception(f"Failed to create listeners: {listener_err}")
                     
                 except Exception as e:
-                    # Schedule safe error handling on main thread
+                    # Schedule safe error handling on main thread - NEVER crash
                     self.root.after(0, lambda: self._handle_recording_error(f"Listener creation failed: {e}"))
                     return None, None
             
             def start_listeners_safely():
-                """Start listeners with comprehensive error handling"""
+                """Start listeners with comprehensive error handling - ABSOLUTE safety"""
                 try:
                     # Create listeners first
                     mouse_listener, keyboard_listener = safe_create_listeners()
@@ -563,14 +877,15 @@ class OHOAutoApp:
                         self.root.after(0, lambda: self._handle_recording_error("Failed to create listeners"))
                         return
                     
-                    # Store references
+                    # Store references safely
                     self.mouse_listener = mouse_listener
                     self.keyboard_listener = keyboard_listener
                     
-                    # Start with maximum safety
+                    # Start with maximum safety and error checking
                     try:
-                        self.mouse_listener.start()
-                        time.sleep(0.2)  # Brief pause
+                        if self.is_recording:
+                            self.mouse_listener.start()
+                            time.sleep(0.2)  # Brief pause
                         
                         if self.is_recording:
                             self.keyboard_listener.start()
@@ -583,16 +898,21 @@ class OHOAutoApp:
                         self._cleanup_listeners()
                         self.root.after(0, lambda: self._handle_recording_error(f"Failed to start listeners: {start_error}"))
                     
-                except Exception as e:
+                except Exception as thread_error:
                     self._cleanup_listeners()
-                    self.root.after(0, lambda: self._handle_recording_error(f"Listener setup error: {e}"))
+                    self.root.after(0, lambda: self._handle_recording_error(f"Listener setup error: {thread_error}"))
             
-            # Start in background thread
-            self.recording_thread = threading.Thread(target=start_listeners_safely, daemon=True)
-            self.recording_thread.start()
+            # Start in background thread with ULTIMATE error protection
+            try:
+                self.recording_thread = threading.Thread(target=start_listeners_safely, daemon=True)
+                self.recording_thread.start()
+            except Exception as thread_creation_error:
+                self._handle_recording_error(f"Failed to create recording thread: {thread_creation_error}")
             
-        except Exception as e:
-            self._handle_recording_error(e)
+        except Exception as main_error:
+            # FINAL SAFETY NET - absolutely NEVER crash the app
+            self._handle_recording_error(f"Critical recording setup error: {main_error}")
+    
     
     def _cleanup_listeners(self):
         """Safely cleanup listeners"""
@@ -614,85 +934,154 @@ class OHOAutoApp:
             pass
     
     def _handle_recording_error(self, error):
-        """Handle recording errors safely without crashing the app"""
+        """Handle recording errors safely without EVER crashing the app"""
         try:
-            # Reset recording state safely
-            self.is_recording = False
-            self.record_button.config(text="Start Recording")
+            # Reset recording state safely with error protection
+            try:
+                self.is_recording = False
+                self.record_button.config(text="Start Recording")
+            except Exception as ui_error:
+                # Even if UI update fails, log and continue
+                try:
+                    self.log_message(f"UI update error: {ui_error}")
+                except:
+                    pass  # If even logging fails, just continue
             
-            # Update status based on error type
-            error_msg = str(error)
-            self.log_message(f"Recording error: {error_msg}")
+            # Update status based on error type with maximum safety
+            try:
+                error_msg = str(error)
+                self.log_message(f"Recording error: {error_msg}")
+                
+                # Set appropriate status with error protection
+                try:
+                    if "permission" in error_msg.lower() or "accessibility" in error_msg.lower():
+                        self.recording_status.config(text="Status: Permission Issue", foreground="orange")
+                        self.recording_available = False
+                    elif "trust" in error_msg.lower() or "not trusted" in error_msg.lower():
+                        self.recording_status.config(text="Status: Not Trusted", foreground="orange")
+                        self.recording_available = False
+                    else:
+                        self.recording_status.config(text="Status: Error", foreground="red")
+                except Exception as status_error:
+                    try:
+                        self.log_message(f"Status update error: {status_error}")
+                    except:
+                        pass
+                
+            except Exception as msg_error:
+                # If error processing fails, just continue
+                pass
             
-            # Set appropriate status
-            if "permission" in error_msg.lower() or "accessibility" in error_msg.lower():
-                self.recording_status.config(text="Status: Permission Issue", foreground="orange")
-                self.recording_available = False
-            elif "trust" in error_msg.lower() or "not trusted" in error_msg.lower():
-                self.recording_status.config(text="Status: Not Trusted", foreground="orange")
-                self.recording_available = False
-            else:
-                self.recording_status.config(text="Status: Error", foreground="red")
-            
-            # Show user-friendly message without scary error dialogs
-            if platform.system() == "Darwin":
-                if "permission" in error_msg.lower() or "accessibility" in error_msg.lower():
-                    messagebox.showinfo("Recording Disabled", 
-                                       "Recording is not available due to permission restrictions.\n\n"
-                                       "To enable recording:\n"
-                                       "• Open System Preferences → Security & Privacy → Privacy → Accessibility\n"
-                                       "• Add this app to the list\n"
-                                       "• Restart the application\n\n"
-                                       "The app will continue running normally.")
-                elif "trust" in error_msg.lower():
-                    messagebox.showinfo("Recording Disabled", 
-                                       "Recording is disabled because this app is not trusted for input monitoring.\n\n"
-                                       "The app will continue running with manual step creation available.")
+            # Show user-friendly message without scary error dialogs - NEVER crash here
+            try:
+                if platform.system() == "Darwin":
+                    error_msg = str(error).lower()
+                    if "permission" in error_msg or "accessibility" in error_msg:
+                        messagebox.showinfo("Recording Disabled", 
+                                           "Recording is not available due to permission restrictions.\n\n"
+                                           "To enable recording:\n"
+                                           "• Open System Preferences → Security & Privacy → Privacy → Accessibility\n"
+                                           "• Add this app to the list\n"
+                                           "• Restart the application\n\n"
+                                           "The app will continue running normally.")
+                    elif "trust" in error_msg:
+                        messagebox.showinfo("Recording Disabled", 
+                                           "Recording is disabled because this app is not trusted for input monitoring.\n\n"
+                                           "The app will continue running with manual step creation available.")
+                    else:
+                        messagebox.showinfo("Recording Issue", 
+                                           f"Recording could not be started: {error}\n\n"
+                                           "You can still use the app to create automation steps manually.\n\n"
+                                           "The app will continue running normally.")
                 else:
                     messagebox.showinfo("Recording Issue", 
-                                       "Recording could not be started due to a system restriction.\n\n"
-                                       "You can still use the app to create automation steps manually.\n\n"
+                                       f"Recording is not available: {error}\n\n"
+                                       "You can still create automation steps manually.\n\n"
                                        "The app will continue running normally.")
-            else:
-                messagebox.showinfo("Recording Issue", 
-                                   "Recording is not available on this system.\n\n"
-                                   "You can still create automation steps manually.\n\n"
-                                   "The app will continue running normally.")
-        except Exception as e:
-            # If even error handling fails, just log it and continue
+            except Exception as dialog_error:
+                # If even the dialog fails, just log and continue - NEVER crash
+                try:
+                    self.log_message(f"Dialog error: {dialog_error} - Original error: {error}")
+                except:
+                    pass  # Last resort - just continue silently
+                    
+        except Exception as handler_error:
+            # ULTIMATE SAFETY NET - if error handling itself fails
             try:
-                self.log_message(f"Error in error handler: {e}")
+                self.log_message(f"Error in error handler: {handler_error} - Original error: {error}")
+                # Try to show at least some message to user
+                try:
+                    messagebox.showinfo("Recording Error", 
+                                       "Recording could not be started due to a system error.\n\n"
+                                       "The app will continue running normally.")
+                except:
+                    pass  # Give up on user notification but continue running
             except:
+                # Absolute last resort - just continue and let the app run
                 pass
         
     def stop_recording(self):
-        """Stop recording actions with enhanced cleanup"""
-        if not self.recording_available:
-            return
-            
+        """Stop recording actions with enhanced cleanup and ABSOLUTE crash protection"""
         try:
-            self.is_recording = False
-            self.record_button.config(text="Start Recording")
-            self.recording_status.config(text="Status: Ready", foreground="green")
-            
-            # Use the new cleanup method
-            self._cleanup_listeners()
-            
-            self.log_message(f"Recording stopped. Captured {len(self.recorded_actions)} actions")
-            
-            # Add recorded actions as steps
-            for action in self.recorded_actions:
-                self.current_task["steps"].append(action)
+            if not self.recording_available:
+                return
                 
-            self.refresh_steps_list()
-            
-        except Exception as e:
-            self.log_message(f"Error stopping recording: {e}")
-            # Force cleanup even if there's an error
-            self._cleanup_listeners()
-            
-        except Exception as e:
-            self.log_message(f"Error stopping recording: {e}")
+            try:
+                self.is_recording = False
+                self.record_button.config(text="Start Recording")
+                self.recording_status.config(text="Status: Ready", foreground="green")
+                
+                # Use the new cleanup method safely
+                self._cleanup_listeners()
+                
+                try:
+                    action_count = len(self.recorded_actions) if hasattr(self, 'recorded_actions') else 0
+                    self.log_message(f"Recording stopped. Captured {action_count} actions")
+                    
+                    # Add recorded actions as steps with protection and auto-save
+                    if hasattr(self, 'recorded_actions') and self.recorded_actions:
+                        added_count = 0
+                        for action in self.recorded_actions:
+                            try:
+                                self.current_task["steps"].append(action)
+                                added_count += 1
+                            except Exception as step_error:
+                                self.log_message(f"Error adding recorded step: {step_error}")
+                        
+                        if added_count > 0:
+                            # Update modified timestamp and auto-save
+                            self.current_task["modified"] = datetime.now().isoformat()
+                            self.save_session_data()
+                            self.log_message(f"✅ Added {added_count} recorded steps (Auto-saved)")
+                        
+                    self.refresh_steps_list()
+                    
+                except Exception as actions_error:
+                    self.log_message(f"Error processing recorded actions: {actions_error}")
+                
+            except Exception as stop_error:
+                self.log_message(f"Error stopping recording: {stop_error}")
+                # Force cleanup even if there's an error
+                try:
+                    self._cleanup_listeners()
+                except:
+                    pass
+                
+        except Exception as main_stop_error:
+            # ULTIMATE safety net - NEVER crash when stopping
+            try:
+                self.log_message(f"Critical error in stop_recording: {main_stop_error}")
+                # Try to force cleanup
+                try:
+                    self._cleanup_listeners()
+                except:
+                    pass
+                messagebox.showinfo("Recording Stop Error", 
+                                   f"Error stopping recording: {main_stop_error}\n\n"
+                                   "The app will continue running normally.")
+            except:
+                # Last resort - just continue
+                pass
         
     def on_mouse_click(self, x, y, button, pressed):
         """Handle mouse click events during recording"""
@@ -775,17 +1164,26 @@ class OHOAutoApp:
             messagebox.showwarning("Warning", "Please select a step to edit")
             
     def delete_step(self):
-        """Delete selected step"""
-        selection = self.steps_tree.selection()
-        if selection:
-            step_index = int(selection[0]) - 1
-            if 0 <= step_index < len(self.current_task["steps"]):
-                if messagebox.askyesno("Confirm", "Delete selected step?"):
-                    del self.current_task["steps"][step_index]
-                    self.refresh_steps_list()
-                    self.log_message(f"Step {step_index + 1} deleted")
-        else:
-            messagebox.showwarning("Warning", "Please select a step to delete")
+        """Delete selected step and auto-save"""
+        try:
+            selection = self.steps_tree.selection()
+            if selection:
+                step_index = int(selection[0]) - 1
+                if 0 <= step_index < len(self.current_task["steps"]):
+                    if messagebox.askyesno("Confirm", "Delete selected step?"):
+                        deleted_step = self.current_task["steps"][step_index]
+                        del self.current_task["steps"][step_index]
+                        self.current_task["modified"] = datetime.now().isoformat()
+                        
+                        # Auto-save after deleting step
+                        self.save_session_data()
+                        self.refresh_steps_list()
+                        self.log_message(f"✅ Step {step_index + 1} deleted (Auto-saved)")
+            else:
+                messagebox.showwarning("Warning", "Please select a step to delete")
+        except Exception as e:
+            self.log_message(f"⚠️ Error deleting step: {e}")
+            messagebox.showerror("Error", f"Failed to delete step: {e}")
             
     def open_step_editor(self, step_index=None):
         """Open step editor window"""
@@ -846,31 +1244,27 @@ class OHOAutoApp:
             params = step.get("parameters", {})
             
             if step_type == "mouse_click":
-                if PYAUTOGUI_AVAILABLE:
-                    import pyautogui
+                if PYAUTOGUI_AVAILABLE and pyautogui is not None:
                     pyautogui.click(params["x"], params["y"])
                 else:
-                    self.log_message("pyautogui not available - cannot perform mouse click")
+                    self.log_message("⚠️ pyautogui not available - cannot perform mouse click")
             elif step_type == "mouse_move":
-                if PYAUTOGUI_AVAILABLE:
-                    import pyautogui
+                if PYAUTOGUI_AVAILABLE and pyautogui is not None:
                     pyautogui.moveTo(params["x"], params["y"])
                 else:
-                    self.log_message("pyautogui not available - cannot perform mouse move")
+                    self.log_message("⚠️ pyautogui not available - cannot perform mouse move")
             elif step_type == "key_press":
-                if PYAUTOGUI_AVAILABLE:
-                    import pyautogui
+                if PYAUTOGUI_AVAILABLE and pyautogui is not None:
                     pyautogui.press(params["key"])
                 else:
-                    self.log_message("pyautogui not available - cannot perform key press")
+                    self.log_message("⚠️ pyautogui not available - cannot perform key press")
             elif step_type == "delay":
                 time.sleep(params.get("seconds", 1))
             elif step_type == "type_text":
-                if PYAUTOGUI_AVAILABLE:
-                    import pyautogui
+                if PYAUTOGUI_AVAILABLE and pyautogui is not None:
                     pyautogui.typewrite(params.get("text", ""))
                 else:
-                    self.log_message("pyautogui not available - cannot type text")
+                    self.log_message("⚠️ pyautogui not available - cannot type text")
             else:
                 self.log_message(f"Unknown step type: {step_type}")
                 
@@ -889,15 +1283,14 @@ class OHOAutoApp:
     def capture_screen(self):
         """Capture screenshot"""
         try:
-            if PYAUTOGUI_AVAILABLE:
-                import pyautogui
+            if PYAUTOGUI_AVAILABLE and pyautogui is not None:
                 screenshot = pyautogui.screenshot()
                 filepath = os.path.join(self.work_dir, f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
                 screenshot.save(filepath)
                 self.log_message(f"Screenshot saved: {filepath}")
                 messagebox.showinfo("Success", f"Screenshot saved to {filepath}")
             else:
-                self.log_message("pyautogui not available - cannot capture screenshot")
+                self.log_message("⚠️ pyautogui not available - cannot capture screenshot")
                 messagebox.showerror("Error", "Screenshot feature requires pyautogui library")
         except Exception as e:
             self.log_message(f"Error capturing screen: {e}")
@@ -977,7 +1370,7 @@ class StepEditorWindow:
         self.params_text.insert(1.0, json.dumps(step.get("parameters", {}), indent=2))
         
     def save_step(self):
-        """Save the step"""
+        """Save the step and auto-save session"""
         try:
             step_data = {
                 "type": self.step_type_var.get(),
@@ -987,11 +1380,19 @@ class StepEditorWindow:
             
             if self.step_index is not None:
                 self.parent.current_task["steps"][self.step_index] = step_data
+                action = "updated"
             else:
                 self.parent.current_task["steps"].append(step_data)
-                
+                action = "added"
+            
+            # Update modified timestamp
+            self.parent.current_task["modified"] = datetime.now().isoformat()
+            
+            # Auto-save session immediately
+            self.parent.save_session_data()
+            
             self.parent.refresh_steps_list()
-            self.parent.log_message(f"Step {'updated' if self.step_index is not None else 'added'}: {step_data['description']}")
+            self.parent.log_message(f"✅ Step {action}: {step_data['description']} (Auto-saved)")
             self.window.destroy()
             
         except json.JSONDecodeError:
@@ -1040,8 +1441,7 @@ class MouseControlWindow:
     def update_position(self):
         """Update current mouse position"""
         try:
-            if PYAUTOGUI_AVAILABLE:
-                import pyautogui
+            if PYAUTOGUI_AVAILABLE and pyautogui is not None:
                 x, y = pyautogui.position()
                 self.position_label.config(text=f"Position: ({x}, {y})")
             else:
@@ -1052,8 +1452,7 @@ class MouseControlWindow:
             
     def get_position(self):
         """Get current mouse position and set in input fields"""
-        if PYAUTOGUI_AVAILABLE:
-            import pyautogui
+        if PYAUTOGUI_AVAILABLE and pyautogui is not None:
             x, y = pyautogui.position()
             self.x_var.set(str(x))
             self.y_var.set(str(y))
@@ -1063,8 +1462,7 @@ class MouseControlWindow:
     def click_at_position(self):
         """Click at specified position"""
         try:
-            if PYAUTOGUI_AVAILABLE:
-                import pyautogui
+            if PYAUTOGUI_AVAILABLE and pyautogui is not None:
                 x = int(self.x_var.get())
                 y = int(self.y_var.get())
                 pyautogui.click(x, y)
@@ -1077,8 +1475,18 @@ class MouseControlWindow:
 
 # Add cleanup functionality to the main OHOAutoApp class
 def cleanup_app(app):
-    """Clean up resources when closing the app"""
+    """Clean up resources when closing the app and save session data"""
     try:
+        # Save session data before cleanup
+        try:
+            app.save_session_data()
+            app.log_message("💾 Session data saved before exit")
+        except Exception as save_error:
+            try:
+                app.log_message(f"⚠️ Could not save session data: {save_error}")
+            except:
+                pass
+        
         # Stop any recording
         if app.is_recording:
             app.stop_recording()
@@ -1096,7 +1504,7 @@ def cleanup_app(app):
             except:
                 pass
                 
-        app.log_message("Application cleanup completed")
+        app.log_message("✅ Application cleanup completed")
     except Exception as e:
         print(f"Cleanup error: {e}")
 

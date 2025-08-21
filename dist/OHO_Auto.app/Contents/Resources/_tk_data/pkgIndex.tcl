@@ -1,3 +1,2 @@
-if {![package vsatisfies [package provide Tcl] 9.0]} return
-    package ifneeded tk 9.0.2 [list load [file normalize [file join $dir .. libtcl9tk9.0.dylib]]]
-package ifneeded Tk 9.0.2 [list package require -exact tk 9.0.2]
+if {![package vsatisfies [package provide Tcl] 8.6.0]} return
+package ifneeded Tk 8.6.17 [list load [file normalize [file join $dir .. libtk8.6.dylib]]]
