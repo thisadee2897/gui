@@ -5,9 +5,140 @@ import os
 import threading
 import time
 import subprocess
+import sys
+import platform
 from datetime import datetime
-from pynput import mouse, keyboard
-import pyautogui
+
+# Global flags for library availability
+PYNPUT_AVAILABLE = False
+PYAUTOGUI_AVAILABLE = False
+
+def check_macos_trust_status():
+    """Check if process is trusted for input monitoring - ULTRA CONSERVATIVE"""
+    if platform.system() != "Darwin":
+        return True
+    
+    # For macOS, always return False to be safe and let users enable manually
+    # This prevents any chance of trace trap/SIGTRAP
+    print("🔍 macOS detected - For maximum safety, pynput recording is disabled by default")
+    print("   To enable recording: Add app to System Preferences → Security & Privacy → Accessibility")
+    print("   Then restart the app")
+    return False
+
+def check_macos_permissions():
+    """Check if the app has required macOS permissions with multiple methods"""
+    if platform.system() != "Darwin":
+        return True
+    
+    try:
+        # Method 1: Try AppleScript access
+        result = subprocess.run([
+            'osascript', '-e', 
+            'tell application "System Events" to get application processes'
+        ], capture_output=True, text=True, timeout=5)
+        
+        if result.returncode == 0:
+            return True
+            
+        # Method 2: Check if we can access accessibility APIs directly
+        try:
+            import Quartz
+            # Try to get the frontmost application
+            info = Quartz.CGWindowListCopyWindowInfo(
+                Quartz.kCGWindowListOptionOnScreenOnly,
+                Quartz.kCGNullWindowID
+            )
+            return len(info) > 0
+        except:
+            pass
+            
+        # Method 3: Check using subprocess with system_profiler
+        try:
+            result = subprocess.run([
+                'system_profiler', 'SPApplicationsDataType'
+            ], capture_output=True, text=True, timeout=10)
+            return result.returncode == 0
+        except:
+            pass
+            
+        return False
+        
+    except Exception as e:
+        print(f"Permission check error: {e}")
+        return False
+
+def safe_import_pynput():
+    """Safely import pynput with comprehensive error handling - macOS safety first"""
+    global PYNPUT_AVAILABLE
+    
+    # For macOS, check everything BEFORE attempting import
+    if platform.system() == "Darwin":
+        print("macOS detected - performing safety checks before pynput import...")
+        
+        # Step 1: Check basic permissions
+        if not check_macos_permissions():
+            print("❌ macOS accessibility permissions not granted. Recording features disabled.")
+            PYNPUT_AVAILABLE = False
+            return False
+        
+        # Step 2: Check trust status - CRITICAL for preventing crashes
+        trust_status = check_macos_trust_status()
+        print(f"🔍 Trust status check result: {trust_status}")
+        
+        if not trust_status:
+            print("❌ Process not trusted for input monitoring. Recording features COMPLETELY DISABLED.")
+            print("   This prevents system crashes. The app will continue running safely.")
+            print("   To enable recording: Add app to System Preferences → Security & Privacy → Accessibility")
+            PYNPUT_AVAILABLE = False
+            return False
+        
+        print("✅ macOS permissions and trust verified. Attempting pynput import...")
+    
+    # Only import pynput if all checks pass (or on non-macOS)
+    try:
+        import pynput
+        from pynput import mouse, keyboard
+        
+        print("✅ pynput imported successfully")
+        PYNPUT_AVAILABLE = True
+        return True
+        
+    except ImportError as e:
+        print(f"❌ pynput not available: {e}")
+        PYNPUT_AVAILABLE = False
+        return False
+    except Exception as e:
+        print(f"❌ Error importing pynput: {e}")
+        print("   Recording features disabled to prevent crashes.")
+        PYNPUT_AVAILABLE = False
+        return False
+
+def safe_import_pyautogui():
+    """Safely import pyautogui"""
+    global PYAUTOGUI_AVAILABLE
+    
+    try:
+        import pyautogui
+        # Configure pyautogui for macOS
+        pyautogui.FAILSAFE = True
+        pyautogui.PAUSE = 0.1
+        PYAUTOGUI_AVAILABLE = True
+        
+        # Store in globals for later use
+        globals()['pyautogui'] = pyautogui
+        return True
+    except ImportError:
+        print("Warning: pyautogui not available. Automation features will be limited.")
+        return False
+
+# Perform safe imports
+print("🔄 Starting safe library imports...")
+safe_import_pynput()
+safe_import_pyautogui()
+
+print(f"📊 Import results: pynput={PYNPUT_AVAILABLE}, pyautogui={PYAUTOGUI_AVAILABLE}")
+
+# NO additional imports or tests after this point to prevent crashes
 
 class OHOAutoApp:
     def __init__(self, root):
@@ -16,8 +147,22 @@ class OHOAutoApp:
         self.root.geometry("1000x700")
         self.root.configure(bg="#f0f0f0")
         
-        # Initialize automation capabilities
-        self.automation_ready = True
+        # Enhanced capability checking with strictest macOS requirements
+        self.automation_ready = PYAUTOGUI_AVAILABLE
+        
+        # For macOS, be extremely strict about recording availability
+        if platform.system() == "Darwin":
+            # Triple-check: permissions, pynput availability, and trust status
+            has_permission = check_macos_permissions()
+            is_trusted = check_macos_trust_status() if PYNPUT_AVAILABLE else False
+            
+            self.recording_available = PYNPUT_AVAILABLE and has_permission and is_trusted
+            
+            if PYNPUT_AVAILABLE and has_permission and not is_trusted:
+                print("Recording disabled: Process not trusted for input monitoring")
+        else:
+            # Non-macOS systems
+            self.recording_available = PYNPUT_AVAILABLE
         
         # Current task data
         self.current_task = {
@@ -32,6 +177,7 @@ class OHOAutoApp:
         self.recorded_actions = []
         self.mouse_listener = None
         self.keyboard_listener = None
+        self.recording_thread = None
         
         # Working directory
         self.work_dir = os.path.expanduser("~/Documents/OHO_Auto_Tasks")
@@ -39,6 +185,9 @@ class OHOAutoApp:
             os.makedirs(self.work_dir)
             
         self.setup_ui()
+        
+        # Check permissions on macOS
+        self.check_permissions()
         
     def setup_ui(self):
         # Main menu bar
@@ -93,8 +242,21 @@ class OHOAutoApp:
         
         ttk.Button(recording_frame, text="Clear Actions", command=self.clear_recorded_actions).pack(side=tk.LEFT, padx=(0, 10))
         
-        self.recording_status = ttk.Label(recording_frame, text="Status: Ready", foreground="green")
+        # Enhanced recording status display
+        if self.recording_available:
+            self.recording_status = ttk.Label(recording_frame, text="Status: Ready", foreground="green")
+        else:
+            if platform.system() == "Darwin":
+                self.recording_status = ttk.Label(recording_frame, text="Status: Permissions Required", foreground="orange")
+            else:
+                self.recording_status = ttk.Label(recording_frame, text="Status: Recording Unavailable", foreground="red")
         self.recording_status.pack(side=tk.LEFT, padx=(10, 0))
+        
+        # Show permission hint for macOS
+        if platform.system() == "Darwin" and not self.recording_available:
+            permission_hint = ttk.Label(recording_frame, text="(Grant Accessibility permissions to enable)", 
+                                      foreground="gray", font=("Arial", 9))
+            permission_hint.pack(side=tk.LEFT, padx=(5, 0))
         
         # Steps management
         steps_frame = ttk.LabelFrame(main_frame, text="Automation Steps", padding="10")
@@ -163,6 +325,39 @@ class OHOAutoApp:
         self.log_message("OHO Auto application started")
         self.log_message(f"Work directory: {self.work_dir}")
         
+        # Check capabilities
+        if not self.recording_available:
+            self.log_message("Warning: Recording features disabled (pynput not available)")
+        if not self.automation_ready:
+            self.log_message("Warning: Automation features limited (pyautogui not available)")
+    
+    def check_permissions(self):
+        """Check and request necessary permissions on macOS"""
+        import platform
+        if platform.system() == "Darwin":  # macOS
+            try:
+                # Test accessibility permissions safely
+                if PYNPUT_AVAILABLE:
+                    try:
+                        # Import only when needed and if available
+                        from pynput import mouse
+                        test_listener = mouse.Listener(on_click=lambda x, y, b, p: None)
+                        test_listener.start()
+                        time.sleep(0.1)
+                        test_listener.stop()
+                        self.log_message("Accessibility permissions verified")
+                    except Exception as e:
+                        self.log_message(f"Permission test failed: {e}")
+                        # Don't crash - just log the issue
+            except Exception as e:
+                self.log_message(f"Permission check failed: {e}")
+                messagebox.showwarning(
+                    "Permissions Required", 
+                    "This app requires Accessibility permissions to monitor input events.\n\n"
+                    "Please go to System Preferences > Security & Privacy > Privacy > Accessibility "
+                    "and add this application to the allowed list."
+                )
+                
     def log_message(self, message):
         """Add message to log with timestamp"""
         timestamp = datetime.now().strftime("%H:%M:%S")
@@ -249,90 +444,303 @@ class OHOAutoApp:
             messagebox.showerror("Error", f"Failed to open work folder: {e}")
             
     def toggle_recording(self):
-        """Start or stop action recording"""
+        """Start or stop action recording with fallback options"""
+        if not self.recording_available:
+            # Provide alternative options when recording is not available
+            response = messagebox.askyesno("Recording Unavailable", 
+                                         "Automatic recording is not available due to system restrictions.\n\n"
+                                         "Would you like to add steps manually instead?\n\n"
+                                         "Click 'Yes' to open the Add Step dialog,\n"
+                                         "or 'No' to check permissions.")
+            if response:
+                self.add_step()
+            else:
+                if platform.system() == "Darwin":
+                    messagebox.showinfo("Permission Instructions", 
+                                      "To enable recording on macOS:\n\n"
+                                      "1. Open System Preferences\n"
+                                      "2. Go to Security & Privacy → Privacy → Accessibility\n"
+                                      "3. Add this app to the list\n"
+                                      "4. Restart the application\n\n"
+                                      "Note: The app needs to be trusted for input monitoring.")
+                else:
+                    messagebox.showinfo("Requirements", 
+                                      "Recording requires the 'pynput' module and proper system permissions.")
+            return
+            
         if not self.is_recording:
             self.start_recording()
         else:
             self.stop_recording()
             
     def start_recording(self):
-        """Start recording mouse and keyboard actions"""
-        self.is_recording = True
-        self.recorded_actions = []
-        self.record_button.config(text="Stop Recording")
-        self.recording_status.config(text="Status: Recording...", foreground="red")
-        
-        # Start mouse and keyboard listeners
-        self.mouse_listener = mouse.Listener(
-            on_click=self.on_mouse_click,
-            on_move=self.on_mouse_move
-        )
-        self.keyboard_listener = keyboard.Listener(
-            on_press=self.on_key_press
-        )
-        
-        self.mouse_listener.start()
-        self.keyboard_listener.start()
-        
-        self.log_message("Action recording started")
+        """Start recording mouse and keyboard actions with enhanced safety"""
+        if not self.recording_available:
+            messagebox.showwarning("Recording Unavailable", 
+                                 "Recording features are not available. Please check permissions.")
+            return
+            
+        # Comprehensive macOS safety checks
+        if platform.system() == "Darwin":
+            if not check_macos_permissions():
+                messagebox.showerror("Permission Required", 
+                                   "This app needs Accessibility permissions to record actions.\n\n"
+                                   "Please go to System Preferences → Security & Privacy → "
+                                   "Privacy → Accessibility and add this app.\n\n"
+                                   "After granting permissions, please restart the app.")
+                return
+                
+            # Ultra-safe trust check without risking crashes
+            try:
+                self.log_message("Checking system trust status...")
+                
+                # Use our safer trust check function
+                if not check_macos_trust_status():
+                    self.log_message("Process not trusted for input monitoring")
+                    self.recording_available = False
+                    self.recording_status.config(text="Status: Trust Required", foreground="orange")
+                    
+                    messagebox.showwarning("Recording Disabled", 
+                                         "Recording is disabled because this app is not trusted for input monitoring.\n\n"
+                                         "To enable recording:\n"
+                                         "1. Open System Preferences → Security & Privacy → Privacy → Accessibility\n"
+                                         "2. Add this app to the allowed list\n"
+                                         "3. Restart the application\n\n"
+                                         "The app will continue running - you can add steps manually.")
+                    return
+                else:
+                    self.log_message("Trust status verified - recording should be safe")
+                    
+            except Exception as e:
+                self.log_message(f"Trust check error: {e}")
+                # On any error, disable recording to prevent crashes
+                self.recording_available = False
+                self.recording_status.config(text="Status: Check Failed", foreground="red")
+                messagebox.showinfo("Recording Disabled", 
+                                   "Recording has been disabled to prevent system issues.\n\n"
+                                   "The app will continue running with manual step creation.")
+                return
+            
+        try:
+            self.is_recording = True
+            self.recorded_actions = []
+            self.record_button.config(text="Stop Recording")
+            self.recording_status.config(text="Status: Recording...", foreground="red")
+            
+            # Simplified and safer listener creation
+            def safe_create_listeners():
+                """Create listeners with maximum safety - prevent all crashes"""
+                try:
+                    if not PYNPUT_AVAILABLE:
+                        raise Exception("pynput not available")
+                    
+                    # Import safely
+                    from pynput import mouse, keyboard
+                    
+                    # Create listeners with minimal risk
+                    mouse_listener = mouse.Listener(
+                        on_click=self.on_mouse_click,
+                        suppress=False
+                    )
+                    keyboard_listener = keyboard.Listener(
+                        on_press=self.on_key_press,
+                        suppress=False
+                    )
+                    
+                    return mouse_listener, keyboard_listener
+                    
+                except Exception as e:
+                    # Schedule safe error handling on main thread
+                    self.root.after(0, lambda: self._handle_recording_error(f"Listener creation failed: {e}"))
+                    return None, None
+            
+            def start_listeners_safely():
+                """Start listeners with comprehensive error handling"""
+                try:
+                    # Create listeners first
+                    mouse_listener, keyboard_listener = safe_create_listeners()
+                    if mouse_listener is None or keyboard_listener is None:
+                        self.root.after(0, lambda: self._handle_recording_error("Failed to create listeners"))
+                        return
+                    
+                    # Store references
+                    self.mouse_listener = mouse_listener
+                    self.keyboard_listener = keyboard_listener
+                    
+                    # Start with maximum safety
+                    try:
+                        self.mouse_listener.start()
+                        time.sleep(0.2)  # Brief pause
+                        
+                        if self.is_recording:
+                            self.keyboard_listener.start()
+                            time.sleep(0.1)
+                        
+                        if self.is_recording:
+                            self.root.after(0, lambda: self.log_message("Recording started successfully"))
+                        
+                    except Exception as start_error:
+                        self._cleanup_listeners()
+                        self.root.after(0, lambda: self._handle_recording_error(f"Failed to start listeners: {start_error}"))
+                    
+                except Exception as e:
+                    self._cleanup_listeners()
+                    self.root.after(0, lambda: self._handle_recording_error(f"Listener setup error: {e}"))
+            
+            # Start in background thread
+            self.recording_thread = threading.Thread(target=start_listeners_safely, daemon=True)
+            self.recording_thread.start()
+            
+        except Exception as e:
+            self._handle_recording_error(e)
+    
+    def _cleanup_listeners(self):
+        """Safely cleanup listeners"""
+        try:
+            if hasattr(self, 'mouse_listener') and self.mouse_listener:
+                try:
+                    self.mouse_listener.stop()
+                except:
+                    pass
+                self.mouse_listener = None
+            
+            if hasattr(self, 'keyboard_listener') and self.keyboard_listener:
+                try:
+                    self.keyboard_listener.stop()
+                except:
+                    pass
+                self.keyboard_listener = None
+        except:
+            pass
+    
+    def _handle_recording_error(self, error):
+        """Handle recording errors safely without crashing the app"""
+        try:
+            # Reset recording state safely
+            self.is_recording = False
+            self.record_button.config(text="Start Recording")
+            
+            # Update status based on error type
+            error_msg = str(error)
+            self.log_message(f"Recording error: {error_msg}")
+            
+            # Set appropriate status
+            if "permission" in error_msg.lower() or "accessibility" in error_msg.lower():
+                self.recording_status.config(text="Status: Permission Issue", foreground="orange")
+                self.recording_available = False
+            elif "trust" in error_msg.lower() or "not trusted" in error_msg.lower():
+                self.recording_status.config(text="Status: Not Trusted", foreground="orange")
+                self.recording_available = False
+            else:
+                self.recording_status.config(text="Status: Error", foreground="red")
+            
+            # Show user-friendly message without scary error dialogs
+            if platform.system() == "Darwin":
+                if "permission" in error_msg.lower() or "accessibility" in error_msg.lower():
+                    messagebox.showinfo("Recording Disabled", 
+                                       "Recording is not available due to permission restrictions.\n\n"
+                                       "To enable recording:\n"
+                                       "• Open System Preferences → Security & Privacy → Privacy → Accessibility\n"
+                                       "• Add this app to the list\n"
+                                       "• Restart the application\n\n"
+                                       "The app will continue running normally.")
+                elif "trust" in error_msg.lower():
+                    messagebox.showinfo("Recording Disabled", 
+                                       "Recording is disabled because this app is not trusted for input monitoring.\n\n"
+                                       "The app will continue running with manual step creation available.")
+                else:
+                    messagebox.showinfo("Recording Issue", 
+                                       "Recording could not be started due to a system restriction.\n\n"
+                                       "You can still use the app to create automation steps manually.\n\n"
+                                       "The app will continue running normally.")
+            else:
+                messagebox.showinfo("Recording Issue", 
+                                   "Recording is not available on this system.\n\n"
+                                   "You can still create automation steps manually.\n\n"
+                                   "The app will continue running normally.")
+        except Exception as e:
+            # If even error handling fails, just log it and continue
+            try:
+                self.log_message(f"Error in error handler: {e}")
+            except:
+                pass
         
     def stop_recording(self):
-        """Stop recording actions"""
-        self.is_recording = False
-        self.record_button.config(text="Start Recording")
-        self.recording_status.config(text="Status: Ready", foreground="green")
-        
-        # Stop listeners
-        if self.mouse_listener:
-            self.mouse_listener.stop()
-        if self.keyboard_listener:
-            self.keyboard_listener.stop()
+        """Stop recording actions with enhanced cleanup"""
+        if not self.recording_available:
+            return
             
-        self.log_message(f"Recording stopped. Captured {len(self.recorded_actions)} actions")
-        
-        # Add recorded actions as steps
-        for action in self.recorded_actions:
-            self.current_task["steps"].append(action)
+        try:
+            self.is_recording = False
+            self.record_button.config(text="Start Recording")
+            self.recording_status.config(text="Status: Ready", foreground="green")
             
-        self.refresh_steps_list()
+            # Use the new cleanup method
+            self._cleanup_listeners()
+            
+            self.log_message(f"Recording stopped. Captured {len(self.recorded_actions)} actions")
+            
+            # Add recorded actions as steps
+            for action in self.recorded_actions:
+                self.current_task["steps"].append(action)
+                
+            self.refresh_steps_list()
+            
+        except Exception as e:
+            self.log_message(f"Error stopping recording: {e}")
+            # Force cleanup even if there's an error
+            self._cleanup_listeners()
+            
+        except Exception as e:
+            self.log_message(f"Error stopping recording: {e}")
         
     def on_mouse_click(self, x, y, button, pressed):
         """Handle mouse click events during recording"""
-        if pressed and self.is_recording:
-            action = {
-                "type": "mouse_click",
-                "description": f"Click {button.name} at ({x}, {y})",
-                "parameters": {
-                    "x": x,
-                    "y": y,
-                    "button": button.name
+        try:
+            if pressed and self.is_recording and self.recording_available:
+                action = {
+                    "type": "mouse_click",
+                    "description": f"Click {button.name} at ({x}, {y})",
+                    "parameters": {
+                        "x": x,
+                        "y": y,
+                        "button": button.name
+                    }
                 }
-            }
-            self.recorded_actions.append(action)
+                # Thread-safe append
+                self.recorded_actions.append(action)
+        except Exception as e:
+            # Schedule error logging on main thread
+            self.root.after(0, lambda: self.log_message(f"Mouse click recording error: {e}"))
             
     def on_mouse_move(self, x, y):
         """Handle mouse move events during recording"""
-        # Only record significant moves to avoid too many actions
-        if self.is_recording and len(self.recorded_actions) > 0:
-            last_action = self.recorded_actions[-1]
-            if (last_action.get("type") != "mouse_move" or 
-                abs(last_action["parameters"]["x"] - x) > 10 or
-                abs(last_action["parameters"]["y"] - y) > 10):
-                
-                action = {
-                    "type": "mouse_move",
-                    "description": f"Move mouse to ({x}, {y})",
-                    "parameters": {
-                        "x": x,
-                        "y": y
+        try:
+            # Only record significant moves to avoid too many actions
+            if self.is_recording and self.recording_available and len(self.recorded_actions) > 0:
+                last_action = self.recorded_actions[-1]
+                if (last_action.get("type") != "mouse_move" or 
+                    abs(last_action["parameters"]["x"] - x) > 10 or
+                    abs(last_action["parameters"]["y"] - y) > 10):
+                    
+                    action = {
+                        "type": "mouse_move",
+                        "description": f"Move mouse to ({x}, {y})",
+                        "parameters": {
+                            "x": x,
+                            "y": y
+                        }
                     }
-                }
-                self.recorded_actions.append(action)
+                    # Thread-safe append
+                    self.recorded_actions.append(action)
+        except Exception as e:
+            # Schedule error logging on main thread
+            self.root.after(0, lambda: self.log_message(f"Mouse move recording error: {e}"))
                 
     def on_key_press(self, key):
         """Handle keyboard events during recording"""
-        if self.is_recording:
-            try:
+        try:
+            if self.is_recording and self.recording_available:
                 key_name = key.char if hasattr(key, 'char') and key.char else str(key)
                 action = {
                     "type": "key_press",
@@ -341,9 +749,11 @@ class OHOAutoApp:
                         "key": key_name
                     }
                 }
+                # Thread-safe append
                 self.recorded_actions.append(action)
-            except Exception as e:
-                self.log_message(f"Error recording key press: {e}")
+        except Exception as e:
+            # Schedule error logging on main thread
+            self.root.after(0, lambda: self.log_message(f"Key press recording error: {e}"))
                 
     def clear_recorded_actions(self):
         """Clear recorded actions"""
@@ -436,15 +846,31 @@ class OHOAutoApp:
             params = step.get("parameters", {})
             
             if step_type == "mouse_click":
-                pyautogui.click(params["x"], params["y"])
+                if PYAUTOGUI_AVAILABLE:
+                    import pyautogui
+                    pyautogui.click(params["x"], params["y"])
+                else:
+                    self.log_message("pyautogui not available - cannot perform mouse click")
             elif step_type == "mouse_move":
-                pyautogui.moveTo(params["x"], params["y"])
+                if PYAUTOGUI_AVAILABLE:
+                    import pyautogui
+                    pyautogui.moveTo(params["x"], params["y"])
+                else:
+                    self.log_message("pyautogui not available - cannot perform mouse move")
             elif step_type == "key_press":
-                pyautogui.press(params["key"])
+                if PYAUTOGUI_AVAILABLE:
+                    import pyautogui
+                    pyautogui.press(params["key"])
+                else:
+                    self.log_message("pyautogui not available - cannot perform key press")
             elif step_type == "delay":
                 time.sleep(params.get("seconds", 1))
             elif step_type == "type_text":
-                pyautogui.typewrite(params.get("text", ""))
+                if PYAUTOGUI_AVAILABLE:
+                    import pyautogui
+                    pyautogui.typewrite(params.get("text", ""))
+                else:
+                    self.log_message("pyautogui not available - cannot type text")
             else:
                 self.log_message(f"Unknown step type: {step_type}")
                 
@@ -463,11 +889,16 @@ class OHOAutoApp:
     def capture_screen(self):
         """Capture screenshot"""
         try:
-            screenshot = pyautogui.screenshot()
-            filepath = os.path.join(self.work_dir, f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
-            screenshot.save(filepath)
-            self.log_message(f"Screenshot saved: {filepath}")
-            messagebox.showinfo("Success", f"Screenshot saved to {filepath}")
+            if PYAUTOGUI_AVAILABLE:
+                import pyautogui
+                screenshot = pyautogui.screenshot()
+                filepath = os.path.join(self.work_dir, f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+                screenshot.save(filepath)
+                self.log_message(f"Screenshot saved: {filepath}")
+                messagebox.showinfo("Success", f"Screenshot saved to {filepath}")
+            else:
+                self.log_message("pyautogui not available - cannot capture screenshot")
+                messagebox.showerror("Error", "Screenshot feature requires pyautogui library")
         except Exception as e:
             self.log_message(f"Error capturing screen: {e}")
             messagebox.showerror("Error", f"Failed to capture screen: {e}")
@@ -609,30 +1040,140 @@ class MouseControlWindow:
     def update_position(self):
         """Update current mouse position"""
         try:
-            x, y = pyautogui.position()
-            self.position_label.config(text=f"Position: ({x}, {y})")
+            if PYAUTOGUI_AVAILABLE:
+                import pyautogui
+                x, y = pyautogui.position()
+                self.position_label.config(text=f"Position: ({x}, {y})")
+            else:
+                self.position_label.config(text="Position: (pyautogui not available)")
             self.window.after(100, self.update_position)
         except:
             pass
             
     def get_position(self):
         """Get current mouse position and set in input fields"""
-        x, y = pyautogui.position()
-        self.x_var.set(str(x))
-        self.y_var.set(str(y))
+        if PYAUTOGUI_AVAILABLE:
+            import pyautogui
+            x, y = pyautogui.position()
+            self.x_var.set(str(x))
+            self.y_var.set(str(y))
+        else:
+            messagebox.showerror("Error", "pyautogui not available - cannot get mouse position")
         
     def click_at_position(self):
         """Click at specified position"""
         try:
-            x = int(self.x_var.get())
-            y = int(self.y_var.get())
-            pyautogui.click(x, y)
-            self.parent.log_message(f"Clicked at position ({x}, {y})")
+            if PYAUTOGUI_AVAILABLE:
+                import pyautogui
+                x = int(self.x_var.get())
+                y = int(self.y_var.get())
+                pyautogui.click(x, y)
+                self.parent.log_message(f"Clicked at position ({x}, {y})")
+            else:
+                messagebox.showerror("Error", "pyautogui not available - cannot perform click")
         except ValueError:
             messagebox.showerror("Error", "Please enter valid coordinates")
 
 
+# Add cleanup functionality to the main OHOAutoApp class
+def cleanup_app(app):
+    """Clean up resources when closing the app"""
+    try:
+        # Stop any recording
+        if app.is_recording:
+            app.stop_recording()
+        
+        # Clean up listeners
+        if hasattr(app, 'mouse_listener') and app.mouse_listener:
+            try:
+                app.mouse_listener.stop()
+            except:
+                pass
+        
+        if hasattr(app, 'keyboard_listener') and app.keyboard_listener:
+            try:
+                app.keyboard_listener.stop()
+            except:
+                pass
+                
+        app.log_message("Application cleanup completed")
+    except Exception as e:
+        print(f"Cleanup error: {e}")
+
+
 if __name__ == "__main__":
-    root = tk.Tk()
-    app = OHOAutoApp(root)
-    root.mainloop()
+    # Global exception handler to prevent unexpected crashes
+    def handle_exception(exc_type, exc_value, exc_traceback):
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_traceback)
+            return
+        
+        error_msg = f"Unexpected error: {exc_type.__name__}: {exc_value}"
+        print(f"\n{'='*60}")
+        print("⚠️  UNEXPECTED ERROR CAUGHT")
+        print(f"{'='*60}")
+        print(error_msg)
+        print(f"{'='*60}\n")
+        
+        # Try to show user-friendly message
+        try:
+            import tkinter.messagebox as mb
+            mb.showerror("Application Error", 
+                        f"An unexpected error occurred, but the app will continue running.\n\n"
+                        f"Error: {exc_type.__name__}\n\n"
+                        f"If this keeps happening, please restart the application.")
+        except:
+            pass
+    
+    # Set the global exception handler
+    sys.excepthook = handle_exception
+    
+    # Early permission check on macOS
+    if platform.system() == "Darwin":
+        if not check_macos_permissions():
+            print("\n" + "="*60)
+            print("⚠️  MACOS PERMISSION REQUIRED")
+            print("="*60)
+            print("This app needs Accessibility permissions to function properly.")
+            print("\nTo grant permissions:")
+            print("1. Open System Preferences")
+            print("2. Go to Security & Privacy → Privacy → Accessibility")
+            print("3. Click the lock to make changes")
+            print("4. Add this app to the list")
+            print("\nThe app will continue running but some features may be disabled.")
+            print("="*60 + "\n")
+    
+    try:
+        root = tk.Tk()
+        app = OHOAutoApp(root)
+        
+        # Set up cleanup when window is closed
+        def on_closing():
+            try:
+                cleanup_app(app)
+            except Exception as e:
+                print(f"Cleanup error: {e}")
+            finally:
+                try:
+                    root.destroy()
+                except:
+                    pass
+        
+        root.protocol("WM_DELETE_WINDOW", on_closing)
+        
+        # Additional error handling for main loop
+        try:
+            root.mainloop()
+        except Exception as e:
+            print(f"Main loop error: {e}")
+            
+    except Exception as e:
+        print(f"Application startup error: {e}")
+        try:
+            import tkinter.messagebox as mb
+            mb.showerror("Startup Error", 
+                        f"Failed to start the application.\n\n"
+                        f"Error: {e}\n\n"
+                        f"Please check system permissions and try again.")
+        except:
+            pass

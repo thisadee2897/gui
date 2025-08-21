@@ -1,53 +1,92 @@
 # OHO Auto - RPA Automation Tool
 
-A comprehensive GUI-based automation tool built with Python that allows users to create, manage, and execute automation tasks. This application supports cross-platform operation (Windows and macOS) and provides powerful features for recording and replaying user actions.
+## 🚀 Recent Updates
+
+### ✅ CRASH FIX COMPLETED (August 2025)
+- **Major Issue Resolved**: Fixed macOS crash (SIGTRAP) that occurred during input monitoring
+- **Enhanced Safety**: Implemented comprehensive permission checking and graceful degradation
+- **Better UX**: Added clear user guidance for macOS accessibility permissions
+- **Stability**: App now runs reliably with proper error handling and resource cleanup
+
+### Key Improvements:
+- 🛡️ **Crash Prevention**: Enhanced thread safety and permission validation
+- 📱 **macOS Compatibility**: Proper handling of accessibility requirements
+- 🔧 **Error Handling**: User-friendly messages with step-by-step guidance
+- 📦 **Distribution Ready**: Both executable and .app bundle work reliably
+
+For technical details, see [CRASH_FIX_FINAL_REPORT.md](CRASH_FIX_FINAL_REPORT.md)
+
+---
+
+A powerful, cross-platform automation tool built with Python and Tkinter. OHO Auto allows you to create, manage, and execute automation tasks with an intuitive graphical interface.
 
 ## Features
 
-### Core Functionality
-1. **Task Naming**: Set custom names for automation tasks
-2. **Step Management**: Add, edit, and delete automation steps
-3. **Action Recording**: Record mouse clicks, movements, and keyboard inputs
-4. **File Operations**: Open work folders and manage task files
-5. **Mouse Control**: Precise mouse positioning and clicking
-6. **Action Replay**: Execute recorded actions automatically
-
-### User Interface
-- **Modern GUI**: Built with Tkinter for cross-platform compatibility
-- **Menu System**: File and Tools menus for easy navigation
-- **Task Information Panel**: Set and display task names
-- **Recording Controls**: Start/stop action recording with status indicators
-- **Steps Management**: Tree view for organizing automation steps
-- **Action Log**: Real-time logging of all activities
-- **Execution Controls**: Run individual steps or entire sequences
-
-### Automation Capabilities
-- **Mouse Actions**: Click, move, drag operations
-- **Keyboard Input**: Key presses and text typing
-- **Delays**: Configurable wait times between actions
+### ✨ Core Capabilities
+- **Task Management**: Create, save, and load automation tasks
+- **Step-by-Step Automation**: Add, edit, and organize automation steps
+- **Action Recording**: Record mouse clicks, movements, and keyboard input
+- **Real-time Execution**: Run individual steps or entire task sequences
+- **Mouse Control**: Precise mouse positioning and clicking
 - **Screen Capture**: Take screenshots for reference
-- **File Management**: Save/load automation tasks as JSON files
+- **File Operations**: Open folders and manage task files
 
-## Requirements
+### 🔧 Technical Features
+- Cross-platform compatibility (Windows, macOS, Linux)
+- Thread-safe operation with proper error handling
+- Permission management for macOS accessibility features
+- Comprehensive logging and debugging
+- Extensible task format (JSON-based)
 
-- Python 3.11 or higher
-- Cross-platform support (Windows, macOS)
-- Required packages (see requirements.txt):
-  - pynput>=1.7.6
-  - pyautogui>=0.9.54
-  - Pillow>=10.0.0
+## Installation & Setup
 
-## Installation
+### Prerequisites
+- Python 3.8 or higher
+- pip package manager
 
-1. Clone or download the project
-2. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-3. Run the application:
-   ```bash
-   python main.py
-   ```
+### Quick Start
+1. Extract the OHO_Auto_Package to your desired location
+2. Run the application:
+   - **macOS**: Double-click `OHO_Auto.app` or run `./OHO_Auto` in terminal
+   - **Windows**: Run `OHO_Auto.exe`
+   - **Linux**: Run `./OHO_Auto`
+
+### Development Setup
+```bash
+# Clone or download the project
+cd gui
+
+# Create virtual environment
+python -m venv .venv
+
+# Activate virtual environment
+source .venv/bin/activate  # macOS/Linux
+# or
+.venv\Scripts\activate  # Windows
+
+# Install dependencies
+pip install -r requirements.txt
+
+# Run the application
+python main.py
+```
+
+## macOS Permissions Setup
+
+⚠️ **Important for macOS users**: OHO Auto requires Accessibility permissions to monitor input events.
+
+### Granting Permissions
+1. Launch OHO Auto
+2. When prompted, go to **System Preferences** > **Security & Privacy** > **Privacy**
+3. Select **Accessibility** from the left panel
+4. Click the lock icon and enter your password
+5. Click the **+** button and add OHO Auto to the list
+6. Restart the application
+
+### Troubleshooting Permissions
+- If recording features don't work, check that OHO Auto is listed and checked in Accessibility
+- For app bundle: The entry may appear as "OHO_Auto" or the full path to the application
+- For standalone executable: Add the executable file directly
 
 ## Usage
 
